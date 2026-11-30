@@ -10,37 +10,34 @@
   * { box-sizing: border-box; margin: 0; padding: 0; }
   body { background: #111; color: #fff; text-align: center; padding: 10px; }
   #container { max-width: 720px; margin: 0 auto; }
-  /* 唯一可见画面：canvas；video 仅作为推理源，移出视口隐藏（不用 display:none，避免部分浏览器停止解码） */
-  canvas {
-    width: 100%;
-    border: 1px solid #333;
-    border-radius: 8px;
-    display: block;
-  }
-  #video {
-    position: absolute;
-    left: -9999px;
-    top: 0;
-    width: 1px;
-    height: 1px;
-    opacity: 0;
-    pointer-events: none;
-  }
   #info { margin: 10px 0; font-size: 14px; color: #aaa; }
   #btn { padding: 10px 20px; font-size: 16px; border: none; border-radius: 6px; background: #2563eb; color: #fff; }
-  .tip { background: #ff9900; color: #000; padding: 8px; margin-bottom: 10px; border-radius: 6px; font-size: 13px; }
+  /* 画面舞台：video 在底层正常解码，canvas 绝对定位盖在上面，视觉上只有一个画面 */
+  .stage { position: relative; margin-top: 10px; }
+  #video {
+    width: 100%;
+    display: block;
+    border: 1px solid #333;
+    border-radius: 8px;
+  }
+  #canvas {
+    position: absolute;
+    top: 0;
+    left: 0;
+    width: 100%;
+    height: 100%;
+  }
 </style>
 </head>
 <body>
 <div id="container">
-  <div class="tip">提示：微信内置浏览器误检偏多，推荐右上角「···」在 Safari 中打开，效果更佳</div>
   <h3>YOLO26n ONNX 网页实时检测</h3>
   <div id="info">等待加载模型...</div>
   <button id="btn">打开后置摄像头</button>
-  <div style="position:relative;margin-top:10px;">
-    <!-- 隐藏的视频流：仅作为推理输入源，不显示 -->
+  <div class="stage">
+    <!-- 底层视频流：保持在视口内，避免浏览器暂停解码（Safari 离屏视频会停止出帧） -->
     <video id="video" autoplay playsinline muted></video>
-    <!-- 唯一可见画面：原始帧 + 检测框都画在这里 -->
+    <!-- 上层画布：原始帧 + 检测框都画在这里，覆盖在 video 上 -->
     <canvas id="canvas"></canvas>
   </div>
 </div>
@@ -75,8 +72,11 @@ const COCO_NAMES = [
   "hair drier","toothbrush"
 ];
 
+/** sigmoid：兜底处理未经过激活的 logits */
+function sigmoid(x) { return 1 / (1 + Math.exp(-x)); }
+
 /**
- * 预处理：把视频帧缩放/填充到 640x640，转成 NCHW float32 张量
+ * 预处理：把视频帧缩放到 640x640，转成 NCHW float32 张量
  */
 function preprocessImage(img, targetSize = 640) {
   const tmpCanvas = document.createElement("canvas");
@@ -88,7 +88,6 @@ function preprocessImage(img, targetSize = 640) {
   const float32 = new Float32Array(3 * targetSize * targetSize);
   for (let i = 0; i < imgData.data.length; i += 4) {
     const idx = i / 4;
-    // RGB -> BGR 与模型输入对齐（按 YOLO 导出默认顺序）
     float32[idx] = imgData.data[i + 2] / 255.0;
     float32[idx + targetSize * targetSize] = imgData.data[i + 1] / 255.0;
     float32[idx + 2 * targetSize * targetSize] = imgData.data[i] / 255.0;
@@ -144,31 +143,52 @@ async function loadModel() {
 async function detectLoop() {
   if (!session || !runFlag) return;
 
-  // 以视频实际分辨率作为画布尺寸（只显示这一个画面）
+  // 以视频实际分辨率作为画布内部尺寸，CSS 拉伸覆盖 video
   canvas.width = video.videoWidth;
   canvas.height = video.videoHeight;
 
   const inputTensor = preprocessImage(video, 640);
   const outputs = await session.run({ images: inputTensor });
-  const out = outputs[Object.keys(outputs)[0]].data;
+  const outTensor = outputs[Object.keys(outputs)[0]];
+  const out = outTensor.data;
+  const dims = outTensor.dims;
+
+  // 自适应输出布局：ultralytics 标准为 [1, 84, 8400]（通道在前），兼容 [1, 8400, 84]
+  let channels, anchors, layout;
+  if (dims.length === 3 && dims[1] === 4 + COCO_NAMES.length) {
+    channels = dims[1]; anchors = dims[2]; layout = "chw";
+  } else if (dims.length === 3) {
+    channels = dims[2]; anchors = dims[1]; layout = "hwc";
+  } else {
+    channels = 4 + COCO_NAMES.length; anchors = out.length / channels; layout = "hwc";
+  }
+  const numClass = channels - 4;
 
   const rawBoxes = [];
-  const dim = 84;                       // 4 坐标 + 80 类
-  const numDets = out.length / dim;
-
-  for (let d = 0; d < numDets; d++) {
-    const base = d * dim;
-    const cx = out[base + 0];
-    const cy = out[base + 1];
-    const w = out[base + 2];
-    const h = out[base + 3];
-    const clsScores = out.slice(base + 4, base + dim);
+  for (let d = 0; d < anchors; d++) {
+    let cx, cy, w, h, scores;
+    if (layout === "chw") {
+      // 通道在前：out[channel * anchors + anchor]
+      cx = out[d];
+      cy = out[anchors + d];
+      w = out[2 * anchors + d];
+      h = out[3 * anchors + d];
+      scores = new Array(numClass);
+      for (let c = 0; c < numClass; c++) scores[c] = out[(4 + c) * anchors + d];
+    } else {
+      // anchor 在前：out[anchor * channels + channel]
+      const base = d * channels;
+      cx = out[base]; cy = out[base + 1]; w = out[base + 2]; h = out[base + 3];
+      scores = Array.prototype.slice.call(out, base + 4, base + channels);
+    }
 
     let maxConf = 0;
     let clsId = 0;
-    for (let c = 0; c < clsScores.length; c++) {
-      if (clsScores[c] > maxConf) { maxConf = clsScores[c]; clsId = c; }
+    for (let c = 0; c < scores.length; c++) {
+      if (scores[c] > maxConf) { maxConf = scores[c]; clsId = c; }
     }
+    // 兜底：若分数 >1，说明输出是 logits，过一次 sigmoid
+    if (maxConf > 1) maxConf = sigmoid(maxConf);
     // 低于阈值直接丢弃，不进入 NMS
     if (maxConf < CONF_THRESHOLD) continue;
 
@@ -186,8 +206,8 @@ async function detectLoop() {
 
   const finalBoxes = nms(rawBoxes, IOU_THRESHOLD);
 
-  // 唯一可见画面：先贴原始帧，再叠加检测框
-  ctx.drawImage(video, 0, 0);
+  // 上层画布：先贴原始帧，再叠加检测框
+  ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
   ctx.strokeStyle = "#00ff00";
   ctx.lineWidth = 2;
   ctx.fillStyle = "#00ff00";
@@ -206,6 +226,7 @@ btn.onclick = async () => {
   try {
     stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" } });
     video.srcObject = stream;
+    await video.play();
     runFlag = true;
     detectLoop();
     info.innerText = "📷 摄像头已开启，实时检测中";
