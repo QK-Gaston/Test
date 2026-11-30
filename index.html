@@ -3,9 +3,11 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-<title>YOLO26n 网页检测(直接加载pt)</title>
-<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.17.0/dist/tf.min.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/yolov8js@0.1.1/dist/yolov8.min.js"></script>
+<title>YOLO26n 网页检测</title>
+<script type="module">
+import { YOLO } from 'https://cdn.jsdelivr.net/npm/@ultralytics/yolov8@0.0.1-alpha.18/dist/yolov8.esm.js';
+window.YOLO = YOLO;
+</script>
 <style>
 *{box-sizing:border-box;margin:0;padding:0}
 body{background:#111;color:#fff;text-align:center;padding:10px}
@@ -18,7 +20,7 @@ video,canvas{width:100%;border:1px solid #333;border-radius:8px}
 <body>
 <div id="container">
   <h3>YOLO26n 网页实时检测</h3>
-  <div id="info">等待加载 pt 模型...（首次加载较慢）</div>
+  <div id="info">等待加载模型...</div>
   <button id="btn">打开后置摄像头</button>
   <div style="position:relative;margin-top:10px;">
     <video id="video" autoplay playsinline style="display:none"></video>
@@ -36,7 +38,7 @@ let model = null;
 let stream = null;
 let runFlag = false;
 
-// COCO类别名称
+// COCO类别
 const COCO_NAMES = [
 "person","bicycle","car","motorcycle","airplane","bus","train","truck","boat","traffic light",
 "fire hydrant","stop sign","parking meter","bench","bird","cat","dog","horse","sheep","cow",
@@ -49,40 +51,38 @@ const COCO_NAMES = [
 "hair drier","toothbrush"
 ];
 
-// 加载pt模型
 async function loadModel() {
   info.innerText = "正在加载 yolo26n.pt ...";
   try {
-    model = await yolov8.load("./yolo26n.pt", {confidence:0.25});
-    info.innerText = "✅模型加载完成，点击按钮开启摄像头";
+    // 注意：这里是WASM推理，直接加载pt
+    model = await new YOLO("./yolo26n.pt", {confidence:0.25});
+    info.innerText = "✅模型加载完成，点击开启摄像头";
   } catch (err) {
     info.innerText = "❌模型加载失败：" + err.message;
     console.error(err);
   }
 }
 
-// 推理循环
 async function detectLoop() {
   if (!model || !runFlag) return;
   canvas.width = video.videoWidth;
   canvas.height = video.videoHeight;
   ctx.drawImage(video,0,0);
-  // 推理
-  const results = await model.detect(video);
-  // 画框
+  const results = await model.predict(video);
   ctx.strokeStyle="#00ff00";
   ctx.lineWidth=2;
   ctx.fillStyle="#00ff00";
   ctx.font="16px sans-serif";
-  for(let box of results) {
-    ctx.strokeRect(box.x, box.y, box.w, box.h);
-    const text = COCO_NAMES[box.class] + " " + box.confidence.toFixed(2);
-    ctx.fillText(text, box.x, box.y-4);
+  for(const box of results) {
+    const [x,y,w,h] = box.bbox;
+    ctx.strokeRect(x,y,w,h);
+    const clsName = COCO_NAMES[box.class];
+    const text = `${clsName} ${box.confidence.toFixed(2)}`;
+    ctx.fillText(text, x, y-4);
   }
   requestAnimationFrame(detectLoop);
 }
 
-// 打开摄像头
 btn.onclick = async () => {
   if(!model) return alert("模型还没加载好");
   try {
