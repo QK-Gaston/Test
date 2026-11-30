@@ -3,11 +3,8 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-<title>YOLO26n 网页检测</title>
-<script type="module">
-import { YOLO } from 'https://cdn.jsdelivr.net/npm/@ultralytics/yolov8@0.0.1-alpha.18/dist/yolov8.esm.js';
-window.YOLO = YOLO;
-</script>
+<title>YOLO26n ONNX 网页检测</title>
+<script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.18.0/dist/ort.min.js"></script>
 <style>
 *{box-sizing:border-box;margin:0;padding:0}
 body{background:#111;color:#fff;text-align:center;padding:10px}
@@ -19,8 +16,8 @@ video,canvas{width:100%;border:1px solid #333;border-radius:8px}
 </head>
 <body>
 <div id="container">
-  <h3>YOLO26n 网页实时检测</h3>
-  <div id="info">等待加载模型...</div>
+  <h3>YOLO26n ONNX 网页实时检测</h3>
+  <div id="info">等待加载 onnx 模型...</div>
   <button id="btn">打开后置摄像头</button>
   <div style="position:relative;margin-top:10px;">
     <video id="video" autoplay playsinline style="display:none"></video>
@@ -34,11 +31,11 @@ const canvas = document.getElementById("canvas");
 const ctx = canvas.getContext("2d");
 const btn = document.getElementById("btn");
 const info = document.getElementById("info");
-let model = null;
+let session = null;
 let stream = null;
 let runFlag = false;
+const modelPath = "./yolo26n.onnx";
 
-// COCO类别
 const COCO_NAMES = [
 "person","bicycle","car","motorcycle","airplane","bus","train","truck","boat","traffic light",
 "fire hydrant","stop sign","parking meter","bench","bird","cat","dog","horse","sheep","cow",
@@ -51,11 +48,50 @@ const COCO_NAMES = [
 "hair drier","toothbrush"
 ];
 
+function preprocessImage(img, targetSize=640) {
+  const tmpCanvas = document.createElement("canvas");
+  tmpCanvas.width = targetSize;
+  tmpCanvas.height = targetSize;
+  const tctx = tmpCanvas.getContext("2d");
+  tctx.drawImage(img,0,0,targetSize,targetSize);
+  const imgData = tctx.getImageData(0,0,targetSize,targetSize);
+  const float32 = new Float32Array(3*targetSize*targetSize);
+  for(let i=0;i<imgData.data.length;i+=4){
+    const idx = i/4;
+    float32[idx] = imgData.data[i+2]/255.0;
+    float32[idx+targetSize*targetSize] = imgData.data[i+1]/255.0;
+    float32[idx+2*targetSize*targetSize] = imgData.data[i]/255.0;
+  }
+  return new ort.Tensor("float32", float32, [1,3,targetSize,targetSize]);
+}
+
+function nms(boxes, iouThresh=0.45) {
+  const result = [];
+  boxes.sort((a,b)=>b.conf - a.conf);
+  for(let i=0;i<boxes.length;i++){
+    const b1 = boxes[i];
+    let keep = true;
+    for(let j=0;j<result.length;j++){
+      const b2 = result[j];
+      const x1 = Math.max(b1.x, b2.x);
+      const y1 = Math.max(b1.y, b2.y);
+      const x2 = Math.min(b1.x+b1.w, b2.x+b2.w);
+      const y2 = Math.min(b1.y+b1.h, b2.y+b2.h);
+      const inter = Math.max(0, x2-x1)*Math.max(0,y2-y1);
+      const union = b1.w*b1.h + b2.w*b2.h - inter;
+      const iou = inter / union;
+      if(iou>iouThresh){keep=false;break;}
+    }
+    if(keep) result.push(b1);
+  }
+  return result;
+}
+
 async function loadModel() {
-  info.innerText = "正在加载 yolo26n.pt ...";
+  info.innerText = "正在加载 yolo26n.onnx ...";
   try {
-    // 注意：这里是WASM推理，直接加载pt
-    model = await new YOLO("./yolo26n.pt", {confidence:0.25});
+    ort.env.wasm.wasmPaths = "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.18.0/dist/";
+    session = await ort.InferenceSession.create(modelPath);
     info.innerText = "✅模型加载完成，点击开启摄像头";
   } catch (err) {
     info.innerText = "❌模型加载失败：" + err.message;
@@ -64,31 +100,58 @@ async function loadModel() {
 }
 
 async function detectLoop() {
-  if (!model || !runFlag) return;
+  if (!session || !runFlag) return;
   canvas.width = video.videoWidth;
   canvas.height = video.videoHeight;
+  const inputTensor = preprocessImage(video,640);
+  const outputs = await session.run({images:inputTensor});
+  const out = outputs[Object.keys(outputs)[0]].data;
+  const boxes = [];
+  const confThresh = 0.25;
+  const dim = 84;
+  const numDets = out.length / dim;
+  for(let d=0;d<numDets;d++){
+    const cx = out[d*dim+0];
+    const cy = out[d*dim+1];
+    const w = out[d*dim+2];
+    const h = out[d*dim+3];
+    const clsScores = out.slice(d*dim+4, d*dim+dim);
+    let maxConf = 0;
+    let clsId = 0;
+    for(let c=0;c<clsScores.length;c++){
+      if(clsScores[c]>maxConf){maxConf=clsScores[c];clsId=c;}
+    }
+    if(maxConf>confThresh){
+      const scaleX = video.videoWidth / 640;
+      const scaleY = video.videoHeight / 640;
+      boxes.push({
+        x:(cx - w/2)*scaleX,
+        y:(cy - h/2)*scaleY,
+        w:w*scaleX,
+        h:h*scaleY,
+        conf:maxConf,
+        cls:clsId
+      })
+    }
+  }
+  const validBoxes = nms(boxes,0.45);
   ctx.drawImage(video,0,0);
-  const results = await model.predict(video);
   ctx.strokeStyle="#00ff00";
   ctx.lineWidth=2;
   ctx.fillStyle="#00ff00";
   ctx.font="16px sans-serif";
-  for(const box of results) {
-    const [x,y,w,h] = box.bbox;
-    ctx.strokeRect(x,y,w,h);
-    const clsName = COCO_NAMES[box.class];
-    const text = `${clsName} ${box.confidence.toFixed(2)}`;
-    ctx.fillText(text, x, y-4);
+  for(const b of validBoxes){
+    ctx.strokeRect(b.x,b.y,b.w,b.h);
+    const text = COCO_NAMES[b.cls] + " " + b.conf.toFixed(2);
+    ctx.fillText(text, b.x, b.y-4);
   }
   requestAnimationFrame(detectLoop);
 }
 
 btn.onclick = async () => {
-  if(!model) return alert("模型还没加载好");
+  if(!session) return alert("模型还没加载好");
   try {
-    stream = await navigator.mediaDevices.getUserMedia({
-      video:{facingMode:"environment"}
-    });
+    stream = await navigator.mediaDevices.getUserMedia({video:{facingMode:"environment"}});
     video.srcObject = stream;
     video.style.display="block";
     runFlag = true;
