@@ -4,23 +4,43 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
 <title>YOLO26n ONNX 网页检测</title>
+<!-- 本地 ort 运行时（与本文件同目录） -->
 <script src="./ort.min.js"></script>
 <style>
-*{box-sizing:border-box;margin:0;padding:0}
-body{background:#111;color:#fff;text-align:center;padding:10px}
-#container{max-width:720px;margin:0 auto}
-video,canvas{width:100%;border:1px solid #333;border-radius:8px}
-#info{margin:10px 0;font-size:14px;color:#aaa}
-#btn{padding:10px 20px;font-size:16px;border:none;border-radius:6px;background:#2563eb;color:#fff}
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { background: #111; color: #fff; text-align: center; padding: 10px; }
+  #container { max-width: 720px; margin: 0 auto; }
+  /* 唯一可见画面：canvas；video 仅作为推理源，移出视口隐藏（不用 display:none，避免部分浏览器停止解码） */
+  canvas {
+    width: 100%;
+    border: 1px solid #333;
+    border-radius: 8px;
+    display: block;
+  }
+  #video {
+    position: absolute;
+    left: -9999px;
+    top: 0;
+    width: 1px;
+    height: 1px;
+    opacity: 0;
+    pointer-events: none;
+  }
+  #info { margin: 10px 0; font-size: 14px; color: #aaa; }
+  #btn { padding: 10px 20px; font-size: 16px; border: none; border-radius: 6px; background: #2563eb; color: #fff; }
+  .tip { background: #ff9900; color: #000; padding: 8px; margin-bottom: 10px; border-radius: 6px; font-size: 13px; }
 </style>
 </head>
 <body>
 <div id="container">
+  <div class="tip">提示：微信内置浏览器误检偏多，推荐右上角「···」在 Safari 中打开，效果更佳</div>
   <h3>YOLO26n ONNX 网页实时检测</h3>
   <div id="info">等待加载模型...</div>
   <button id="btn">打开后置摄像头</button>
   <div style="position:relative;margin-top:10px;">
-    <video id="video" autoplay playsinline style="display:none"></video>
+    <!-- 隐藏的视频流：仅作为推理输入源，不显示 -->
+    <video id="video" autoplay playsinline muted></video>
+    <!-- 唯一可见画面：原始帧 + 检测框都画在这里 -->
     <canvas id="canvas"></canvas>
   </div>
 </div>
@@ -31,141 +51,168 @@ const canvas = document.getElementById("canvas");
 const ctx = canvas.getContext("2d");
 const btn = document.getElementById("btn");
 const info = document.getElementById("info");
+
 let session = null;
 let stream = null;
 let runFlag = false;
+
 const modelPath = "./yolo26n.onnx";
 
+// 置信度阈值（调高可抑制误检）；如仍有误检可改为 0.4
+const CONF_THRESHOLD = 0.35;
+const IOU_THRESHOLD = 0.45;
+
+// COCO 80 类类别名
 const COCO_NAMES = [
-"person","bicycle","car","motorcycle","airplane","bus","train","truck","boat","traffic light",
-"fire hydrant","stop sign","parking meter","bench","bird","cat","dog","horse","sheep","cow",
-"elephant","bear","zebra","giraffe","backpack","umbrella","handbag","tie","suitcase","frisbee",
-"skis","snowboard","sports ball","kite","baseball bat","baseball glove","skateboard","surfboard",
-"tennis racket","bottle","wine glass","cup","fork","knife","spoon","bowl","banana","apple",
-"sandwich","orange","broccoli","carrot","hot dog","pizza","donut","cake","chair","couch",
-"potted plant","bed","dining table","toilet","tv","laptop","mouse","remote","keyboard","cell phone",
-"microwave","oven","toaster","sink","refrigerator","book","clock","vase","scissors","teddy bear",
-"hair drier","toothbrush"
+  "person","bicycle","car","motorcycle","airplane","bus","train","truck","boat","traffic light",
+  "fire hydrant","stop sign","parking meter","bench","bird","cat","dog","horse","sheep","cow",
+  "elephant","bear","zebra","giraffe","backpack","umbrella","handbag","tie","suitcase","frisbee",
+  "skis","snowboard","sports ball","kite","baseball bat","baseball glove","skateboard","surfboard",
+  "tennis racket","bottle","wine glass","cup","fork","knife","spoon","bowl","banana","apple",
+  "sandwich","orange","broccoli","carrot","hot dog","pizza","donut","cake","chair","couch",
+  "potted plant","bed","dining table","toilet","tv","laptop","mouse","remote","keyboard","cell phone",
+  "microwave","oven","toaster","sink","refrigerator","book","clock","vase","scissors","teddy bear",
+  "hair drier","toothbrush"
 ];
 
-function preprocessImage(img, targetSize=640) {
+/**
+ * 预处理：把视频帧缩放/填充到 640x640，转成 NCHW float32 张量
+ */
+function preprocessImage(img, targetSize = 640) {
   const tmpCanvas = document.createElement("canvas");
   tmpCanvas.width = targetSize;
   tmpCanvas.height = targetSize;
   const tctx = tmpCanvas.getContext("2d");
-  tctx.drawImage(img,0,0,targetSize,targetSize);
-  const imgData = tctx.getImageData(0,0,targetSize,targetSize);
-  const float32 = new Float32Array(3*targetSize*targetSize);
-  for(let i=0;i<imgData.data.length;i+=4){
-    const idx = i/4;
-    float32[idx] = imgData.data[i+2]/255.0;
-    float32[idx+targetSize*targetSize] = imgData.data[i+1]/255.0;
-    float32[idx+2*targetSize*targetSize] = imgData.data[i]/255.0;
+  tctx.drawImage(img, 0, 0, targetSize, targetSize);
+  const imgData = tctx.getImageData(0, 0, targetSize, targetSize);
+  const float32 = new Float32Array(3 * targetSize * targetSize);
+  for (let i = 0; i < imgData.data.length; i += 4) {
+    const idx = i / 4;
+    // RGB -> BGR 与模型输入对齐（按 YOLO 导出默认顺序）
+    float32[idx] = imgData.data[i + 2] / 255.0;
+    float32[idx + targetSize * targetSize] = imgData.data[i + 1] / 255.0;
+    float32[idx + 2 * targetSize * targetSize] = imgData.data[i] / 255.0;
   }
-  return new ort.Tensor("float32", float32, [1,3,targetSize,targetSize]);
+  return new ort.Tensor("float32", float32, [1, 3, targetSize, targetSize]);
 }
 
-function nms(boxes, iouThresh=0.45) {
-  const result = [];
-  boxes.sort((a,b)=>b.conf - a.conf);
-  for(let i=0;i<boxes.length;i++){
-    const b1 = boxes[i];
-    let keep = true;
-    for(let j=0;j<result.length;j++){
-      const b2 = result[j];
-      const x1 = Math.max(b1.x, b2.x);
-      const y1 = Math.max(b1.y, b2.y);
-      const x2 = Math.min(b1.x+b1.w, b2.x+b2.w);
-      const y2 = Math.min(b1.y+b1.h, b2.y+b2.h);
-      const inter = Math.max(0, x2-x1)*Math.max(0,y2-y1);
-      const union = b1.w*b1.h + b2.w*b2.h - inter;
-      const iou = inter / union;
-      if(iou>iouThresh){keep=false;break;}
+/**
+ * NMS 非极大值抑制
+ */
+function nms(boxes, iouThresh) {
+  if (boxes.length === 0) return [];
+  boxes.sort((a, b) => b.conf - a.conf);
+  const keep = [];
+  for (let i = 0; i < boxes.length; i++) {
+    const boxA = boxes[i];
+    let discard = false;
+    for (let j = 0; j < keep.length; j++) {
+      const boxB = keep[j];
+      const x1 = Math.max(boxA.x, boxB.x);
+      const y1 = Math.max(boxA.y, boxB.y);
+      const x2 = Math.min(boxA.x + boxA.w, boxB.x + boxB.w);
+      const y2 = Math.min(boxA.y + boxA.h, boxB.y + boxB.h);
+      const interW = Math.max(0, x2 - x1);
+      const interH = Math.max(0, y2 - y1);
+      const interArea = interW * interH;
+      const areaA = boxA.w * boxA.h;
+      const areaB = boxB.w * boxB.h;
+      const unionArea = areaA + areaB - interArea;
+      const iou = unionArea <= 0 ? 0 : interArea / unionArea;
+      if (iou > iouThresh) { discard = true; break; }
     }
-    if(keep) result.push(b1);
+    if (!discard) keep.push(boxA);
   }
-  return result;
+  return keep;
 }
 
 async function loadModel() {
   info.innerText = "正在加载 yolo26n.onnx ...";
   try {
-    // 重点：本地路径，wasm文件和html同目录
     ort.env.wasm.wasmPaths = "./";
-    // 优先SIMD，不支持自动回落普通wasm
     ort.env.wasm.simd = true;
     session = await ort.InferenceSession.create(modelPath, {
       executionProviders: ["wasm"]
     });
-    info.innerText = "✅模型加载完成，点击开启摄像头";
+    info.innerText = "✅ 模型加载完成，点击开启摄像头";
   } catch (err) {
-    info.innerText = "❌模型加载失败：" + err.message;
+    info.innerText = "❌ 模型加载失败：" + err.message;
     console.error(err);
   }
 }
 
 async function detectLoop() {
   if (!session || !runFlag) return;
+
+  // 以视频实际分辨率作为画布尺寸（只显示这一个画面）
   canvas.width = video.videoWidth;
   canvas.height = video.videoHeight;
-  const inputTensor = preprocessImage(video,640);
-  const outputs = await session.run({images:inputTensor});
+
+  const inputTensor = preprocessImage(video, 640);
+  const outputs = await session.run({ images: inputTensor });
   const out = outputs[Object.keys(outputs)[0]].data;
-  const boxes = [];
-  const confThresh = 0.25;
-  const dim = 84;
+
+  const rawBoxes = [];
+  const dim = 84;                       // 4 坐标 + 80 类
   const numDets = out.length / dim;
-  for(let d=0;d<numDets;d++){
-    const cx = out[d*dim+0];
-    const cy = out[d*dim+1];
-    const w = out[d*dim+2];
-    const h = out[d*dim+3];
-    const clsScores = out.slice(d*dim+4, d*dim+dim);
+
+  for (let d = 0; d < numDets; d++) {
+    const base = d * dim;
+    const cx = out[base + 0];
+    const cy = out[base + 1];
+    const w = out[base + 2];
+    const h = out[base + 3];
+    const clsScores = out.slice(base + 4, base + dim);
+
     let maxConf = 0;
     let clsId = 0;
-    for(let c=0;c<clsScores.length;c++){
-      if(clsScores[c]>maxConf){maxConf=clsScores[c];clsId=c;}
+    for (let c = 0; c < clsScores.length; c++) {
+      if (clsScores[c] > maxConf) { maxConf = clsScores[c]; clsId = c; }
     }
-    if(maxConf>confThresh){
-      const scaleX = video.videoWidth / 640;
-      const scaleY = video.videoHeight / 640;
-      boxes.push({
-        x:(cx - w/2)*scaleX,
-        y:(cy - h/2)*scaleY,
-        w:w*scaleX,
-        h:h*scaleY,
-        conf:maxConf,
-        cls:clsId
-      })
-    }
+    // 低于阈值直接丢弃，不进入 NMS
+    if (maxConf < CONF_THRESHOLD) continue;
+
+    const scaleX = video.videoWidth / 640;
+    const scaleY = video.videoHeight / 640;
+    rawBoxes.push({
+      x: (cx - w / 2) * scaleX,
+      y: (cy - h / 2) * scaleY,
+      w: w * scaleX,
+      h: h * scaleY,
+      conf: maxConf,
+      cls: clsId
+    });
   }
-  const validBoxes = nms(boxes,0.45);
-  ctx.drawImage(video,0,0);
-  ctx.strokeStyle="#00ff00";
-  ctx.lineWidth=2;
-  ctx.fillStyle="#00ff00";
-  ctx.font="16px sans-serif";
-  for(const b of validBoxes){
-    ctx.strokeRect(b.x,b.y,b.w,b.h);
+
+  const finalBoxes = nms(rawBoxes, IOU_THRESHOLD);
+
+  // 唯一可见画面：先贴原始帧，再叠加检测框
+  ctx.drawImage(video, 0, 0);
+  ctx.strokeStyle = "#00ff00";
+  ctx.lineWidth = 2;
+  ctx.fillStyle = "#00ff00";
+  ctx.font = "16px sans-serif";
+  for (const b of finalBoxes) {
+    ctx.strokeRect(b.x, b.y, b.w, b.h);
     const text = COCO_NAMES[b.cls] + " " + b.conf.toFixed(2);
-    ctx.fillText(text, b.x, b.y-4);
+    ctx.fillText(text, b.x, b.y - 4);
   }
+
   requestAnimationFrame(detectLoop);
 }
 
 btn.onclick = async () => {
-  if(!session) return alert("模型还没加载好");
+  if (!session) { alert("模型还没加载好"); return; }
   try {
-    stream = await navigator.mediaDevices.getUserMedia({video:{facingMode:"environment"}});
+    stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" } });
     video.srcObject = stream;
-    video.style.display="block";
     runFlag = true;
     detectLoop();
-    info.innerText = "📷摄像头已开启，实时检测中";
-  } catch(e) {
-    info.innerText = "❌摄像头打开失败：" + e.message;
+    info.innerText = "📷 摄像头已开启，实时检测中";
+  } catch (e) {
+    info.innerText = "❌ 摄像头打开失败：" + e.message;
   }
-}
+};
 
 loadModel();
 </script>
