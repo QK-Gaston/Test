@@ -90,8 +90,13 @@ function nms(boxes, iouThresh=0.45) {
 async function loadModel() {
   info.innerText = "正在加载 yolo26n.onnx ...";
   try {
+    // 重点：本地路径，wasm文件和html同目录
     ort.env.wasm.wasmPaths = "./";
-    session = await ort.InferenceSession.create(modelPath);
+    // 优先SIMD，不支持自动回落普通wasm
+    ort.env.wasm.simd = true;
+    session = await ort.InferenceSession.create(modelPath, {
+      executionProviders: ["wasm"]
+    });
     info.innerText = "✅模型加载完成，点击开启摄像头";
   } catch (err) {
     info.innerText = "❌模型加载失败：" + err.message;
